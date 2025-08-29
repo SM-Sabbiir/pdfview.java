@@ -1,0 +1,272 @@
+package com.ax360d.booknest;
+
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.content.Context;
+import android.content.SharedPreferences;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.util.Log;
+import android.widget.ProgressBar;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import androidx.appcompat.app.AppCompatActivity;
+import androidx.core.app.NotificationCompat;
+
+import com.airbnb.lottie.LottieAnimationView;
+import com.github.barteksc.pdfviewer.PDFView;
+import com.github.barteksc.pdfviewer.listener.OnLoadCompleteListener;
+import com.shockwave.pdfium.PdfDocument;
+import com.shockwave.pdfium.PdfiumCore;
+
+import java.io.BufferedInputStream;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+
+public class Pdfview extends AppCompatActivity {
+
+    private static final String CHANNEL_ID = "pdf_download_channel";
+    private static final int NOTIFICATION_ID = 777;
+
+    PDFView pdfView;
+    TextView pdfLoadingText;
+    ProgressBar pdfProgressBar;
+    LottieAnimationView pdflotie;
+
+    public static String assetName = "";
+
+    NotificationManager notificationManager;
+    NotificationCompat.Builder notificationBuilder;
+
+    Handler mainHandler;
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        setContentView(R.layout.activity_pdfview);
+
+        pdfView = findViewById(R.id.pdfView);
+        pdfLoadingText = findViewById(R.id.pdfLoadingText);
+        pdfProgressBar = findViewById(R.id.pdfProgressBar);
+        pdflotie = findViewById(R.id.pdflotie);
+
+        pdfView.setVisibility(android.view.View.INVISIBLE);
+        pdflotie.setVisibility(android.view.View.VISIBLE);
+        pdfProgressBar.setVisibility(android.view.View.VISIBLE);
+
+        mainHandler = new Handler(Looper.getMainLooper());
+
+        createNotificationChannel();
+        setupNotification();
+
+        loadPdf(assetName);
+    }
+
+    @Override
+    protected void onDestroy() {
+        super.onDestroy();
+        cancelNotification(); // Kill হলে notification বন্ধ
+    }
+
+    private void createNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            CharSequence name = "PDF Download";
+            String description = "Notification for PDF download progress";
+            int importance = NotificationManager.IMPORTANCE_LOW;
+
+            NotificationChannel channel = new NotificationChannel(CHANNEL_ID, name, importance);
+            channel.setDescription(description);
+
+            notificationManager = getSystemService(NotificationManager.class);
+            notificationManager.createNotificationChannel(channel);
+        } else {
+            notificationManager = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+        }
+    }
+
+    private void setupNotification() {
+        notificationBuilder = new NotificationCompat.Builder(this, CHANNEL_ID)
+                .setContentTitle("PDF Loading")
+                .setContentText("Loading starting...")
+                .setSmallIcon(R.drawable.ic_pdf)
+                .setOnlyAlertOnce(true)
+                .setProgress(100, 0, false)
+                .setOngoing(true);
+    }
+
+    private void updateNotification(int progress, boolean indeterminate) {
+        if (indeterminate) {
+            notificationBuilder.setContentText("please wait...");
+            notificationBuilder.setProgress(0, 0, true);
+        } else {
+            notificationBuilder.setContentText("কিচ্ছুক্ষন অপেক্ষা করুন " + progress + "%");
+            notificationBuilder.setProgress(100, progress, false);
+        }
+        notificationManager.notify(NOTIFICATION_ID, notificationBuilder.build());
+    }
+
+    private void cancelNotification() {
+        notificationManager.cancel(NOTIFICATION_ID);
+    }
+
+    private void loadPdf(String url) {
+        new Thread(() -> {
+            try {
+                String fileName = "cached_" + url.hashCode() + ".pdf";
+                File cacheFile = new File(getCacheDir(), fileName);
+
+                SharedPreferences prefs = getSharedPreferences("pdf_download", MODE_PRIVATE);
+                int savedProgress = prefs.getInt(fileName + "_progress", 0);
+                boolean isCompleted = prefs.getBoolean(fileName + "_completed", false);
+
+                if (isCompleted && cacheFile.exists() && isValidPdf(cacheFile)) {
+                    cancelNotification();
+                    mainHandler.post(() -> displayPdf(cacheFile));
+                    return;
+                }
+
+                URL pdfUrl = new URL(url);
+                HttpURLConnection connection = (HttpURLConnection) pdfUrl.openConnection();
+
+                if (savedProgress > 0) {
+                    connection.setRequestProperty("Range", "bytes=" + savedProgress + "-");
+                }
+
+                connection.setConnectTimeout(15000);
+                connection.setReadTimeout(15000);
+                connection.connect();
+
+                int responseCode = connection.getResponseCode();
+                int contentLength = connection.getContentLength();
+                boolean isLengthKnown = contentLength > 0;
+
+                FileOutputStream output;
+
+                // 🔁 Resume only if response is Partial
+                if (savedProgress > 0 && responseCode == HttpURLConnection.HTTP_PARTIAL) {
+                    output = new FileOutputStream(cacheFile, true);
+                } else {
+                    if (savedProgress > 0) {
+                        cacheFile.delete();
+                        prefs.edit().remove(fileName + "_progress").apply();
+                        savedProgress = 0;
+                    }
+                    output = new FileOutputStream(cacheFile, false);
+                }
+
+                int fileLength = isLengthKnown ? contentLength + savedProgress : -1;
+
+                InputStream input = new BufferedInputStream(connection.getInputStream());
+                byte[] data = new byte[4096];
+                int totalRead = savedProgress, count;
+                int lastNotifiedProgress = -1;
+
+                updateNotification(0, !isLengthKnown);
+
+                while ((count = input.read(data)) != -1) {
+                    totalRead += count;
+                    output.write(data, 0, count);
+
+                    if (isLengthKnown) {
+                        int progress = (int) ((totalRead * 100L) / fileLength);
+                        if (progress >= lastNotifiedProgress + 2 || progress == 100) {
+                            lastNotifiedProgress = progress;
+                            prefs.edit().putInt(fileName + "_progress", totalRead).apply();
+
+                            int finalProgress = progress;
+                            mainHandler.post(() -> {
+                                pdfLoadingText.setText("PDF লোড হচ্ছে.শুধুমাত্র প্রথম বারের জন্য এটি দীর্ঘসময় লাগবে এরপরের বার থেকে হবে না তাই একটু অপেক্ষা করুন... " + finalProgress + "%");
+                                pdfProgressBar.setProgress(finalProgress);
+                            });
+
+                            updateNotification(finalProgress, false);
+                        }
+                    }
+                }
+
+                output.flush();
+                output.getFD().sync();
+                output.close();
+                input.close();
+
+                if (isValidPdf(cacheFile)) {
+                    prefs.edit()
+                            .putBoolean(fileName + "_completed", true)
+                            .remove(fileName + "_progress")
+                            .apply();
+
+                    cancelNotification();
+                    mainHandler.post(() -> displayPdf(cacheFile));
+                } else {
+                    // 🔁 corrupted resume হলে fresh শুরু
+                    cacheFile.delete();
+                    prefs.edit().remove(fileName + "_progress").remove(fileName + "_completed").apply();
+                    cancelNotification();
+                    mainHandler.post(() -> {
+                        Toast.makeText(this, "Loading incomplete, পুনরায় লোড হচ্ছে...", Toast.LENGTH_SHORT).show();
+                        loadPdf(assetName); // 🔁 fresh start
+                    });
+                }
+
+            } catch (Exception e) {
+                e.printStackTrace();
+                cancelNotification();
+                mainHandler.post(() -> {
+                    pdflotie.setVisibility(android.view.View.GONE);
+                    pdfProgressBar.setVisibility(android.view.View.GONE);
+                    pdfLoadingText.setText("Please try again");
+                    Toast.makeText(Pdfview.this, "PDF লোড করতে ব্যর্থ। ইন্টারনেট চেক করুন।", Toast.LENGTH_LONG).show();
+                });
+            }
+        }).start();
+    }
+
+    private void displayPdf(File file) {
+        if (file != null && file.exists()) {
+            pdfView.fromFile(file)
+                    .enableSwipe(true)
+                    .swipeHorizontal(false)
+                    .enableDoubletap(true)
+                    .defaultPage(0)
+                    .spacing(0)
+                    .enableAntialiasing(true)
+                    .pageFling(true)
+                    .autoSpacing(true)
+                    .onLoad(new OnLoadCompleteListener() {
+                        @Override
+                        public void loadComplete(int nbPages) {
+                            pdfView.setVisibility(android.view.View.VISIBLE);
+                            pdflotie.setVisibility(android.view.View.GONE);
+                            pdfLoadingText.setVisibility(android.view.View.GONE);
+                            pdfProgressBar.setVisibility(android.view.View.GONE);
+                        }
+                    })
+                    .load();
+        } else {
+            pdflotie.setVisibility(android.view.View.GONE);
+            pdfProgressBar.setVisibility(android.view.View.GONE);
+            pdfLoadingText.setText("ফাইল পাওয়া যায়নি");
+            Toast.makeText(this, "PDF ফাইল লোড করা যায়নি", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private boolean isValidPdf(File file) {
+        try {
+            PdfiumCore pdfiumCore = new PdfiumCore(this);
+            PdfDocument doc = pdfiumCore.newDocument(
+                    getContentResolver().openFileDescriptor(Uri.fromFile(file), "r")
+            );
+            pdfiumCore.closeDocument(doc);
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+}
